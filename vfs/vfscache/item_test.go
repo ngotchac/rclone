@@ -869,3 +869,70 @@ func TestItemHandleCachingStaleReopenReadsRemote(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, contents, string(buf[:n]))
 }
+
+// TestItemWriteAtConcurrentOpen checks that opening a second handle
+// on an item while a write is in progress on the first handle does
+// not truncate the cache file.
+//
+// Opening an item calls _truncateToCurrentSize, which stats the cache
+// file. If that happened while a WriteAt was in progress then it
+// could see a partial size, and the following ftruncate would cut off
+// the end of the write once it had finished. The next write then left
+// a hole of zeros in the file, which was uploaded as if it were data.
+func TestItemWriteAtConcurrentOpen(t *testing.T) {
+	r, c := newItemTestCache(t)
+
+	const (
+		chunkSize = 1024 * 1024
+		fileSize  = 16 * chunkSize
+	)
+	contents := []byte(random.String(fileSize))
+
+	item, _ := c.get("race")
+	require.NoError(t, item.Open(nil))
+
+	// Open and close a second handle on the item as fast as
+	// possible while the first handle is being written.
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			assert.NoError(t, item.Open(nil))
+			assert.NoError(t, item.Close(nil))
+		}
+	})
+
+	for off := 0; off < fileSize; off += chunkSize {
+		n, err := item.WriteAt(contents[off:off+chunkSize], int64(off))
+		require.NoError(t, err)
+		require.Equal(t, chunkSize, n)
+	}
+	close(done)
+	wg.Wait()
+
+	require.NoError(t, item.Close(nil))
+
+	// Read the uploaded object and report the first damaged region
+	obj, err := r.Fremote.NewObject(context.Background(), "race")
+	require.NoError(t, err)
+	in, err := obj.Open(context.Background())
+	require.NoError(t, err)
+	got, err := io.ReadAll(in)
+	require.NoError(t, err)
+	require.NoError(t, in.Close())
+	for i := range min(len(got), len(contents)) {
+		if got[i] != contents[i] {
+			j := i
+			for j < len(got) && got[j] == 0 && got[j] != contents[j] {
+				j++
+			}
+			t.Fatalf("uploaded file differs from what was written at offset %d: %d bytes of zeros up to offset %d", i, j-i, j)
+		}
+	}
+	require.Equal(t, len(contents), len(got), "uploaded file has the wrong size")
+}
